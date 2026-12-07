@@ -54,6 +54,8 @@ KEEP_EVENTS = int(os.environ.get("SF_KEEP_EVENTS", "4000"))
 
 os.makedirs(DATA, exist_ok=True)
 MODELS_PATH = os.path.join(DATA, "models.json")
+SESS_DIR = os.path.join(DATA, "sessions")
+os.makedirs(SESS_DIR, exist_ok=True)
 START = time.time()
 
 _lock = threading.RLock()
@@ -85,6 +87,8 @@ class Session:
             self.last_at = time.time()
             if etype == "delta":
                 self.preview = (self.preview + str(ev["data"].get("text", "")))[-200:]
+            if etype == "turn.end":
+                threading.Thread(target=save_session, args=(self,), daemon=True).start()
             for q in list(self.subscribers):
                 try:
                     q.put_nowait(ev)
@@ -95,6 +99,50 @@ class Session:
     def since(self, from_seq):
         with _lock:
             return [e for e in self.events if e["seq"] >= from_seq]
+
+
+def _session_path(sid):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)
+    return os.path.join(SESS_DIR, safe + ".json")
+
+
+def save_session(s):
+    """把会话落盘（2026-12-08）：引擎重启后会话与事件还在，
+    手机端重开能看到历史，不用靠"adopt"重新推一遍。"""
+    try:
+        data = {
+            "sessionId": s.sid,
+            "seq": s.seq,
+            "turns": s.turns[-50:],
+            "events": s.events[-800:],
+            "lastAt": s.last_at,
+            "preview": s.preview,
+        }
+        tmp = _session_path(s.sid) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, _session_path(s.sid))
+    except Exception:
+        pass
+
+
+def load_sessions():
+    for name in os.listdir(SESS_DIR):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(SESS_DIR, name), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            sid = d.get("sessionId") or name[:-5]
+            s = Session(sid)
+            s.seq = int(d.get("seq") or 0)
+            s.turns = d.get("turns") or []
+            s.events = d.get("events") or []
+            s.last_at = float(d.get("lastAt") or 0)
+            s.preview = d.get("preview") or ""
+            _sessions[sid] = s
+        except Exception:
+            continue
 
 
 def get_session(sid):
@@ -553,6 +601,7 @@ class Handler(BaseHTTPRequestHandler):
             if s.running:
                 return self._json(409, {"ok": False, "error": "BUSY"})
             s.turns.append({"id": len(s.turns) + 1, "user": text, "assistant": ""})
+            save_session(s)
             threading.Thread(
                 target=run_turn,
                 args=(s, text, body.get("images") or [], body.get("context") or "", body.get("model")),
@@ -631,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global PORT, HOST, TOKEN
+    load_sessions()
     args = sys.argv[1:]
     for i, a in enumerate(args):
         if a in ("--port", "-p") and i + 1 < len(args):
