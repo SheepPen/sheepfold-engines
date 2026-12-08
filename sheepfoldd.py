@@ -77,6 +77,14 @@ class Session:
         self.turns = []             # [{id,user,assistant}]
         self.subscribers = []       # list[queue.Queue]
 
+    @property
+    def title(self):
+        for t in self.turns:
+            u = (t.get("user") or "").strip().replace("\n", " ")
+            if u:
+                return u[:24]
+        return self.sid[:8]
+
     def emit(self, etype, data=None):
         with _lock:
             self.seq += 1
@@ -462,14 +470,31 @@ async function load(){
   const d = await r.json();
   let h='';
   for(const s of (d.sessions||[])){
-    h += '<div class="card"><div class="row"><b>'+s.sessionId.slice(0,8)+'</b>'+
+    h += '<div class="card" onclick="openSession(\''+s.sessionId+'\')" style="cursor:pointer">'+
+      '<div class="row"><b>'+(s.title||s.sessionId.slice(0,8))+'</b>'+
       '<span class="pill '+(s.running?'ok':'')+'">'+(s.running?'运行中':'空闲')+'</span>'+
-      '<span class="dim">'+s.events+' 条事件 · seq '+s.lastSeq+'</span></div>'+
+      '<span class="dim">'+s.events+' 条事件 · seq '+s.lastSeq+'</span>'+
+      '<span class="dim" style="margin-left:auto">点开 ›</span></div>'+
       '<pre>'+(s.preview||'（暂无内容）')+'</pre></div>';
   }
   document.getElementById('m').innerHTML = h || '<div class="card dim">还没有会话。手机端发一条就会出现在这里。</div>';
 }
-load(); setInterval(load, 3000);
+async function openSession(sid){
+  const t = new URLSearchParams(location.search).get('token');
+  const r = await fetch('/v1/session?sessionId='+encodeURIComponent(sid)+'&token='+t);
+  const d = await r.json();
+  let h = '<div class="card"><div class="row"><b>'+((d.title)||sid.slice(0,8))+'</b>'+
+    '<span class="dim">seq '+d.seq+'</span>'+
+    '<span class="dim" style="margin-left:auto" onclick="load()">‹ 返回列表</span></div>';
+  for(const e of (d.events||[])){
+    const txt = JSON.stringify(e.data||{}).slice(0,600);
+    h += '<div style="margin-top:8px"><span class="pill">'+e.seq+' '+e.type+'</span>'+
+      '<pre>'+(e.type==='delta'?((e.data&&e.data.text)||''):txt)+'</pre></div>';
+  }
+  h += '</div>';
+  document.getElementById('m').innerHTML = h;
+}
+load(); setInterval(function(){ if(document.querySelector('.card')&&window.__detail) return; load(); }, 3000);
 </script></body></html>"""
 
 
@@ -551,11 +576,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/sessions":
             with _lock:
                 out = [{
-                    "sessionId": s.sid, "events": len(s.events), "lastSeq": s.seq,
+                    "sessionId": s.sid, "title": s.title, "events": len(s.events), "lastSeq": s.seq,
                     "lastAt": int(s.last_at), "preview": s.preview, "running": s.running,
                 } for s in _sessions.values()]
             out.sort(key=lambda x: x["lastAt"], reverse=True)
             return self._json(200, {"ok": True, "sessions": out})
+
+        if path == "/v1/session":
+            sid = (qs.get("sessionId") or [""])[0]
+            s = _sessions.get(sid)
+            if s is None:
+                return self._json(404, {"ok": False, "error": "no such session"})
+            with _lock:
+                evs = s.events[-200:]
+            return self._json(200, {
+                "ok": True, "sessionId": s.sid, "title": s.title,
+                "running": s.running, "seq": s.seq, "turns": s.turns[-20:], "events": evs,
+            })
 
         if path == "/v1/history":
             sid = (qs.get("sessionId") or [""])[0]
